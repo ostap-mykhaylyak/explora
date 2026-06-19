@@ -1,0 +1,14 @@
+# Composer
+/vendor/
+composer.lock
+
+# Local caches / runtime
+explora-cache/
+*.log
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp

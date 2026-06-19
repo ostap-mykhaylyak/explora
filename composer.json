@@ -1,0 +1,20 @@
+{
+    "name": "ostap/explora",
+    "description": "Dependency-free PHP CLI for Autonomous System lookups (IP/CIDR/ASN/domain) using official sources: IANA RDAP bootstrap, RIR RDAP, and RIPEstat.",
+    "type": "project",
+    "keywords": ["asn", "rdap", "whois", "bgp", "ip", "cidr", "ripestat", "cli", "networking"],
+    "license": "MIT",
+    "authors": [
+        {
+            "name": "Ostap Mykhaylyak",
+            "email": "me@ostap.dev"
+        }
+    ],
+    "require": {
+        "php": ">=8.0"
+    },
+    "suggest": {
+        "ext-curl": "Recommended HTTP backend (falls back to a TLS stream wrapper)"
+    },
+    "bin": ["explora"]
+}

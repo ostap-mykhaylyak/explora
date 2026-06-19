@@ -1,0 +1,715 @@
+#!/usr/bin/env php
+<?php
+/**
+ * explora — Autonomous System Lookup (IP / ASN / domain) from the CLI.
+ *
+ * Official sources only, no third-party services:
+ *   1. IANA RDAP Bootstrap Registry  (https://data.iana.org/rdap/)
+ *      -> resolves the authoritative RIR for the IP/ASN.
+ *   2. Authoritative RIR RDAP         (ARIN / RIPE NCC / APNIC / LACNIC / AFRINIC)
+ *      -> IETF RFC 9082/9083, the official successor to WHOIS.
+ *   3. RIPEstat (RIPE NCC / RIS)      -> BGP routing data:
+ *        - origin ASN and announced prefix for an IP/CIDR;
+ *        - all prefixes announced by an ASN.
+ *
+ * Usage:
+ *   explora 8.8.8.8
+ *   explora AS15169
+ *   explora google.com 1.1.1.1 AS13335
+ *   explora --json 8.8.8.8
+ */
+
+declare(strict_types=1);
+
+const IANA_BOOTSTRAP = [
+    'ipv4' => 'https://data.iana.org/rdap/ipv4.json',
+    'ipv6' => 'https://data.iana.org/rdap/ipv6.json',
+    'asn'  => 'https://data.iana.org/rdap/asn.json',
+];
+// Official RIPE NCC (RIS) API: prefixes announced by an ASN.
+const RIPESTAT_ANNOUNCED = 'https://stat.ripe.net/data/announced-prefixes/data.json';
+// Official RIPE NCC (RIS) API: origin ASN + BGP prefix for an IP/CIDR.
+const RIPESTAT_NETINFO   = 'https://stat.ripe.net/data/network-info/data.json';
+
+const UA           = 'explora/1.0 (CLI; RDAP/RIPEstat client)';
+const HTTP_TIMEOUT = 30;
+const CACHE_TTL    = 86400; // 24h for the IANA bootstrap files
+
+/* ------------------------------------------------------------------ helpers */
+
+function out(string $s): void { fwrite(STDOUT, $s . PHP_EOL); }
+function err(string $s): void { fwrite(STDERR, $s . PHP_EOL); }
+
+function usage(): void
+{
+    out(<<<TXT
+explora — Autonomous System Lookup via RDAP (official IANA + RIR sources)
+
+USAGE
+  explora [options] <target> [<target> ...]
+
+TARGET
+  IPv4 address   e.g. 8.8.8.8
+  IPv6 address   e.g. 2606:4700:4700::1111
+  CIDR           e.g. 8.8.8.0/24  or  2606:4700::/32
+  ASN            e.g. AS15169  or  15169  (lists announced prefixes)
+  Domain         e.g. google.com  (resolved to IPs, then RDAP lookup)
+
+OPTIONS
+  --json         Structured JSON output
+  --raw          Print the raw RDAP response (single target)
+  --no-prefixes  For ASNs, do not list announced prefixes
+  --no-color     Disable ANSI colors
+  --no-cache     Ignore the local IANA bootstrap cache
+  -h, --help     Show this help
+
+SOURCES
+  IANA RDAP Bootstrap  ->  authoritative RIR (ARIN/RIPE/APNIC/LACNIC/AFRINIC)
+  RDAP protocol, RFC 9082 / 9083.
+  Announced prefixes / origin ASN  ->  RIPEstat (RIPE NCC / RIS), observed BGP.
+TXT);
+}
+
+final class Color
+{
+    public static bool $enabled = true;
+    private const C = [
+        'reset' => "\033[0m", 'bold' => "\033[1m", 'dim' => "\033[2m",
+        'red' => "\033[31m", 'green' => "\033[32m", 'yellow' => "\033[33m",
+        'blue' => "\033[34m", 'cyan' => "\033[36m",
+    ];
+    public static function p(string $name, string $s): string
+    {
+        if (!self::$enabled) return $s;
+        return (self::C[$name] ?? '') . $s . self::C['reset'];
+    }
+}
+
+/* --------------------------------------------------------------- HTTP client */
+
+/**
+ * GET with retry on transient errors (network, 429, 5xx).
+ * Returns [int $status, string $body, array $headers].
+ */
+function httpGet(string $url, string $accept = 'application/json', int $retries = 2): array
+{
+    $attempt = 0;
+    while (true) {
+        try {
+            [$status, $body, $hdr] = httpGetOnce($url, $accept);
+            if (($status === 429 || $status >= 500) && $attempt < $retries) {
+                $attempt++; usleep(300000 * $attempt); continue; // linear backoff
+            }
+            return [$status, $body, $hdr];
+        } catch (RuntimeException $e) {
+            if ($attempt >= $retries) throw $e;
+            $attempt++; usleep(300000 * $attempt);
+        }
+    }
+}
+
+/**
+ * Single GET. Prefers cURL; falls back to a TLS stream. Follows redirects.
+ */
+function httpGetOnce(string $url, string $accept): array
+{
+    if (function_exists('curl_init')) {
+        $ch = curl_init($url);
+        curl_setopt_array($ch, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_FOLLOWLOCATION => true,
+            CURLOPT_MAXREDIRS      => 5,
+            CURLOPT_TIMEOUT        => HTTP_TIMEOUT,
+            CURLOPT_CONNECTTIMEOUT => HTTP_TIMEOUT,
+            CURLOPT_USERAGENT      => UA,
+            CURLOPT_HTTPHEADER     => ["Accept: {$accept}"],
+            CURLOPT_SSL_VERIFYPEER => true,
+            CURLOPT_SSL_VERIFYHOST => 2,
+        ]);
+        $body   = curl_exec($ch);
+        $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+        $errno  = curl_errno($ch);
+        $errstr = curl_error($ch);
+        curl_close($ch);
+        if ($body === false) {
+            throw new RuntimeException("cURL ({$errno}): {$errstr}");
+        }
+        return [$status, (string)$body, []];
+    }
+
+    // Fallback: HTTPS stream wrapper
+    $ctx = stream_context_create([
+        'http' => [
+            'method'          => 'GET',
+            'header'          => "User-Agent: " . UA . "\r\nAccept: {$accept}\r\n",
+            'timeout'         => HTTP_TIMEOUT,
+            'follow_location' => 1,
+            'max_redirects'   => 5,
+            'ignore_errors'   => true,
+        ],
+        'ssl' => ['verify_peer' => true, 'verify_peer_name' => true],
+    ]);
+    $body = @file_get_contents($url, false, $ctx);
+    if ($body === false) {
+        throw new RuntimeException("HTTP request failed: {$url}");
+    }
+    $status = 0;
+    foreach (($http_response_header ?? []) as $h) {
+        if (preg_match('#^HTTP/\S+\s+(\d{3})#', $h, $m)) $status = (int)$m[1];
+    }
+    return [$status, (string)$body, $http_response_header ?? []];
+}
+
+/* ------------------------------------------------------- IANA bootstrap cache */
+
+function cacheDir(): string
+{
+    $base = getenv('XDG_CACHE_HOME') ?: (getenv('TEMP') ?: sys_get_temp_dir());
+    $dir  = rtrim($base, '/\\') . DIRECTORY_SEPARATOR . 'explora-cache';
+    if (!is_dir($dir)) @mkdir($dir, 0775, true);
+    return $dir;
+}
+
+function bootstrap(string $kind, bool $useCache): array
+{
+    $url  = IANA_BOOTSTRAP[$kind];
+    $file = cacheDir() . DIRECTORY_SEPARATOR . "{$kind}.json";
+
+    if ($useCache && is_file($file) && (time() - filemtime($file)) < CACHE_TTL) {
+        $data = json_decode((string)file_get_contents($file), true);
+        if (is_array($data)) return $data;
+    }
+
+    [$status, $body] = httpGet($url, 'application/json');
+    if ($status !== 200) {
+        // If the fetch fails but a stale cache exists, use it.
+        if (is_file($file)) {
+            $data = json_decode((string)file_get_contents($file), true);
+            if (is_array($data)) return $data;
+        }
+        throw new RuntimeException("IANA bootstrap {$kind}: HTTP {$status}");
+    }
+    $data = json_decode($body, true);
+    if (!is_array($data)) {
+        throw new RuntimeException("IANA bootstrap {$kind}: invalid JSON");
+    }
+    if ($useCache) @file_put_contents($file, $body);
+    return $data;
+}
+
+/* ------------------------------------------------------------ range matching */
+
+/** ASN within a "start-end" range or a single "n". */
+function asnInRange(int $asn, string $range): bool
+{
+    if (str_contains($range, '-')) {
+        [$a, $b] = array_map('intval', explode('-', $range, 2));
+        return $asn >= $a && $asn <= $b;
+    }
+    return $asn === (int)$range;
+}
+
+/** IP (v4/v6) within a CIDR. */
+function ipInCidr(string $ip, string $cidr): bool
+{
+    [$net, $bits] = array_pad(explode('/', $cidr, 2), 2, null);
+    $ipB  = inet_pton($ip);
+    $netB = inet_pton($net);
+    if ($ipB === false || $netB === false) return false;
+    if (strlen($ipB) !== strlen($netB)) return false; // v4/v6 mismatch
+
+    $bits  = (int)$bits;
+    $bytes = intdiv($bits, 8);
+    $rem   = $bits % 8;
+
+    if ($bytes > 0 && substr($ipB, 0, $bytes) !== substr($netB, 0, $bytes)) {
+        return false;
+    }
+    if ($rem === 0) return true;
+
+    $mask = chr((0xFF << (8 - $rem)) & 0xFF);
+    return (ord($ipB[$bytes]) & ord($mask)) === (ord($netB[$bytes]) & ord($mask));
+}
+
+/**
+ * Find the authoritative RDAP base for a target given the bootstrap data.
+ * Returns [string $url, int $specificity] or null.
+ */
+function rdapBase(array $boot, callable $match): ?array
+{
+    $best = null; $bestLen = -1;
+    foreach (($boot['services'] ?? []) as $svc) {
+        [$keys, $urls] = [$svc[0] ?? [], $svc[1] ?? []];
+        foreach ($keys as $key) {
+            $len = $match($key);            // -1 = no match, otherwise "specificity"
+            if ($len > $bestLen) {
+                $url = null;                 // prefer https
+                foreach ($urls as $u) { if (str_starts_with($u, 'https')) { $url = $u; break; } }
+                $url ??= $urls[0] ?? null;
+                if ($url) { $best = $url; $bestLen = $len; }
+            }
+        }
+    }
+    return $best === null ? null : [rtrim($best, '/'), $bestLen];
+}
+
+/* --------------------------------------------------------------- RDAP fetch */
+
+function rdapFetch(string $base, string $path): array
+{
+    $url = $base . $path;
+    [$status, $body] = httpGet($url, 'application/rdap+json, application/json');
+    $data = json_decode($body, true);
+    if ($status === 404) {
+        return ['__error' => 'Not found in the registry (HTTP 404)', '__url' => $url];
+    }
+    if ($status < 200 || $status >= 300 || !is_array($data)) {
+        return ['__error' => "RDAP HTTP {$status}", '__url' => $url];
+    }
+    $data['__url'] = $url;
+    return $data;
+}
+
+/* --------------------------------------------------- RDAP field extraction */
+
+/** Read a field (e.g. fn, org) from an entity's vcardArray. */
+function vcardField(array $entity, string $field): ?string
+{
+    $vc = $entity['vcardArray'][1] ?? null;
+    if (!is_array($vc)) return null;
+    foreach ($vc as $row) {
+        if (($row[0] ?? null) === $field) {
+            $val = $row[3] ?? null;
+            if (is_array($val)) $val = implode(' ', array_filter($val, 'is_scalar'));
+            return is_string($val) ? $val : null;
+        }
+    }
+    return null;
+}
+
+/** Find the first entity with a given role (searches nested entities too). */
+function findEntityByRole(array $entities, string $role): ?array
+{
+    foreach ($entities as $e) {
+        if (in_array($role, (array)($e['roles'] ?? []), true)) return $e;
+    }
+    foreach ($entities as $e) {
+        if (!empty($e['entities']) && is_array($e['entities'])) {
+            $r = findEntityByRole($e['entities'], $role);
+            if ($r) return $r;
+        }
+    }
+    return null;
+}
+
+function eventDate(array $rdap, string $action): ?string
+{
+    foreach (($rdap['events'] ?? []) as $ev) {
+        if (($ev['eventAction'] ?? null) === $action) return $ev['eventDate'] ?? null;
+    }
+    return null;
+}
+
+/** Human-readable name of the holding organization. */
+function holderName(array $rdap): ?string
+{
+    $entities = $rdap['entities'] ?? [];
+    foreach (['registrant', 'administrative', 'technical', 'abuse'] as $role) {
+        $e = findEntityByRole($entities, $role);
+        if ($e) {
+            $name = vcardField($e, 'org') ?? vcardField($e, 'fn');
+            if ($name) return $name;
+            if (!empty($e['handle'])) return (string)$e['handle'];
+        }
+    }
+    return null;
+}
+
+/** RIR short name derived from the RDAP URL. */
+function rirFromUrl(string $url): string
+{
+    $host = parse_url($url, PHP_URL_HOST) ?: $url;
+    return match (true) {
+        str_contains($host, 'arin')    => 'ARIN',
+        str_contains($host, 'ripe')    => 'RIPE NCC',
+        str_contains($host, 'apnic')   => 'APNIC',
+        str_contains($host, 'lacnic')  => 'LACNIC',
+        str_contains($host, 'afrinic') => 'AFRINIC',
+        default                        => strtoupper($host),
+    };
+}
+
+/* ------------------------------------------------------------------ lookups */
+
+/**
+ * Look up a single IP or a CIDR (e.g. 8.8.8.0/24).
+ * $version: 'ipv4'|'ipv6'|'cidr4'|'cidr6'. Bootstrap routing uses the network
+ * address; RDAP accepts both /ip/<addr> and /ip/<cidr>.
+ */
+function lookupIp(string $query, string $version, bool $useCache): array
+{
+    $isCidr   = str_contains($query, '/');
+    $netAddr  = $isCidr ? explode('/', $query, 2)[0] : $query;     // for bootstrap routing
+    $bootKind = str_contains($netAddr, ':') ? 'ipv6' : 'ipv4';
+
+    $boot = bootstrap($bootKind, $useCache);
+    $base = rdapBase($boot, fn($cidr) => ipInCidr($netAddr, $cidr) ? (int)explode('/', $cidr)[1] : -1);
+    if ($base === null) {
+        return ['__error' => "No authoritative RIR in the IANA bootstrap for {$query}"];
+    }
+    // RDAP: /ip/<cidr> with the slash NOT encoded (RFC 9082), the rest is.
+    $path = $isCidr
+        ? '/ip/' . rawurlencode($netAddr) . '/' . rawurlencode(explode('/', $query, 2)[1])
+        : '/ip/' . rawurlencode($query);
+    $rdap = rdapFetch($base[0], $path);
+    if (isset($rdap['__error'])) return $rdap;
+
+    // Allocated CIDR
+    $cidr = null;
+    if (!empty($rdap['cidr0_cidrs'][0])) {
+        $c = $rdap['cidr0_cidrs'][0];
+        $pfx = $c['v4prefix'] ?? $c['v6prefix'] ?? null;
+        if ($pfx !== null) $cidr = $pfx . '/' . ($c['length'] ?? '');
+    }
+
+    // Origin ASN: first the non-standard field some RIRs expose (e.g. ARIN),
+    // then the authoritative BGP source (RIPEstat / RIS).
+    $origin = [];
+    foreach ($rdap as $k => $v) {
+        if (str_ends_with((string)$k, 'originautnums') && is_array($v)) {
+            foreach ($v as $a) $origin[] = 'AS' . (int)$a;
+        }
+    }
+
+    $net = originAsn($query);
+    foreach ($net['asns'] as $a) {
+        $as = 'AS' . $a;
+        if (!in_array($as, $origin, true)) $origin[] = $as;
+    }
+
+    // Human-readable name for each origin AS (RDAP autnum, without prefixes).
+    $names = [];
+    foreach ($origin as $as) {
+        $info = lookupAsn($as, $useCache, false);
+        if (!isset($info['__error'])) $names[$as] = $info['name'] ?? $info['holder'] ?? null;
+    }
+
+    return [
+        'kind'          => $isCidr ? 'cidr' : 'ip',
+        'query'         => $query,
+        'rir'           => rirFromUrl($rdap['__url']),
+        'handle'        => $rdap['handle'] ?? null,
+        'name'          => $rdap['name'] ?? null,
+        'holder'        => holderName($rdap),
+        'range'         => isset($rdap['startAddress'], $rdap['endAddress'])
+                             ? "{$rdap['startAddress']} – {$rdap['endAddress']}" : null,
+        'cidr'          => $cidr,
+        'type'          => $rdap['type'] ?? null,
+        'country'       => $rdap['country'] ?? null,
+        'origin_as'     => $origin,
+        'origin_names'  => $names,
+        'bgp_prefix'    => $net['prefix'] ?? null,
+        'origin_source' => $net['source'],
+        'origin_error'  => $net['error'] ?? null,
+        'registered'    => eventDate($rdap, 'registration'),
+        'changed'       => eventDate($rdap, 'last changed'),
+        'port43'        => $rdap['port43'] ?? null,
+        '__url'         => $rdap['__url'],
+        '__raw'         => $rdap,
+    ];
+}
+
+/**
+ * Origin ASN and BGP prefix for an IP or CIDR, from RIPEstat (RIPE NCC / RIS).
+ * Returns ['asns'=>[], 'prefix'=>?str, 'source'=>url, 'error'?=>str].
+ */
+function originAsn(string $resource): array
+{
+    $url = RIPESTAT_NETINFO . '?sourceapp=explora&resource=' . rawurlencode($resource);
+    $res = ['asns' => [], 'prefix' => null, 'source' => $url];
+    try {
+        [$status, $body] = httpGet($url, 'application/json');
+        if ($status !== 200) { $res['error'] = "RIPEstat HTTP {$status}"; return $res; }
+        $data = json_decode($body, true);
+        if (!isset($data['data'])) { $res['error'] = 'Invalid RIPEstat response'; return $res; }
+        $res['prefix'] = $data['data']['prefix'] ?? null;
+        foreach (($data['data']['asns'] ?? []) as $a) {
+            if ($a !== null && $a !== '') $res['asns'][] = (int)$a;
+        }
+    } catch (Throwable $e) {
+        $res['error'] = $e->getMessage();
+    }
+    return $res;
+}
+
+function lookupAsn(string $asn, bool $useCache, bool $withPrefixes = true): array
+{
+    $num  = (int) ltrim(strtoupper($asn), 'AS');
+    $boot = bootstrap('asn', $useCache);
+    $base = rdapBase($boot, fn($range) => asnInRange($num, $range) ? 1 : -1);
+    if ($base === null) {
+        return ['__error' => "No authoritative RIR in the IANA bootstrap for AS{$num}"];
+    }
+    $rdap = rdapFetch($base[0], '/autnum/' . $num);
+    if (isset($rdap['__error'])) return $rdap;
+
+    $res = [
+        'kind'       => 'asn',
+        'query'      => "AS{$num}",
+        'rir'        => rirFromUrl($rdap['__url']),
+        'handle'     => $rdap['handle'] ?? null,
+        'name'       => $rdap['name'] ?? null,
+        'holder'     => holderName($rdap),
+        'range'      => isset($rdap['startAutnum'], $rdap['endAutnum'])
+                          ? "AS{$rdap['startAutnum']} – AS{$rdap['endAutnum']}" : null,
+        'country'    => $rdap['country'] ?? null,
+        'registered' => eventDate($rdap, 'registration'),
+        'changed'    => eventDate($rdap, 'last changed'),
+        'port43'     => $rdap['port43'] ?? null,
+        '__url'      => $rdap['__url'],
+        '__raw'      => $rdap,
+    ];
+
+    if ($withPrefixes) {
+        $pfx = announcedPrefixes($num);
+        $res['prefixes_v4']     = $pfx['v4'];
+        $res['prefixes_v6']     = $pfx['v6'];
+        $res['prefixes_source'] = $pfx['source'];
+        if (isset($pfx['error'])) $res['prefixes_error'] = $pfx['error'];
+    }
+
+    return $res;
+}
+
+/**
+ * Prefixes announced in BGP by an ASN, from RIPEstat (RIPE NCC / RIS).
+ * Returns ['v4'=>[], 'v6'=>[], 'source'=>url, 'error'?=>str].
+ */
+function announcedPrefixes(int $asn): array
+{
+    $url = RIPESTAT_ANNOUNCED . '?sourceapp=explora&resource=AS' . $asn;
+    $res = ['v4' => [], 'v6' => [], 'source' => $url];
+    try {
+        [$status, $body] = httpGet($url, 'application/json');
+        if ($status !== 200) { $res['error'] = "RIPEstat HTTP {$status}"; return $res; }
+        $data = json_decode($body, true);
+        $list = $data['data']['prefixes'] ?? null;
+        if (!is_array($list)) { $res['error'] = 'Invalid RIPEstat response'; return $res; }
+        foreach ($list as $p) {
+            $pfx = $p['prefix'] ?? null;
+            if ($pfx === null) continue;
+            if (str_contains($pfx, ':')) $res['v6'][] = $pfx; else $res['v4'][] = $pfx;
+        }
+        sort($res['v4']); sort($res['v6']);
+    } catch (Throwable $e) {
+        $res['error'] = $e->getMessage();
+    }
+    return $res;
+}
+
+function resolveDomain(string $host): array
+{
+    $ips = [];
+    if (function_exists('dns_get_record')) {
+        foreach ([['A', DNS_A, 'ip'], ['AAAA', DNS_AAAA, 'ipv6']] as [$k, $type, $field]) {
+            $rec = @dns_get_record($host, $type);
+            if (is_array($rec)) foreach ($rec as $r) if (!empty($r[$field])) $ips[] = $r[$field];
+        }
+    }
+    if ($ips === []) { // fallback
+        $r = @gethostbynamel($host);
+        if (is_array($r)) $ips = $r;
+    }
+    return array_values(array_unique($ips));
+}
+
+/* --------------------------------------------------------------- detect type */
+
+function detectType(string $t): string
+{
+    if (filter_var($t, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) return 'ipv4';
+    if (filter_var($t, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6)) return 'ipv6';
+    if (str_contains($t, '/')) {
+        [$net, $bits] = array_pad(explode('/', $t, 2), 2, null);
+        if ($bits !== null && ctype_digit($bits)
+            && filter_var($net, FILTER_VALIDATE_IP)) {
+            $v6 = str_contains($net, ':');
+            if ((int)$bits <= ($v6 ? 128 : 32)) return $v6 ? 'cidr6' : 'cidr4';
+        }
+    }
+    if (preg_match('/^(AS)?\d+$/i', $t))               return 'asn';
+    if (preg_match('/^[a-z0-9.-]+\.[a-z]{2,}$/i', $t)) return 'domain';
+    return 'unknown';
+}
+
+/* ----------------------------------------------------------- human output */
+
+function row(string $label, ?string $value): void
+{
+    if ($value === null || $value === '') return;
+    out('  ' . Color::p('dim', str_pad($label, 12)) . $value);
+}
+
+/** Print a prefix list indented and in columns. */
+function printPrefixList(array $prefixes, int $perRow = 4, int $width = 22): void
+{
+    $i = 0; $line = '';
+    foreach ($prefixes as $p) {
+        $line .= str_pad($p, $width);
+        if (++$i % $perRow === 0) { out('    ' . rtrim($line)); $line = ''; }
+    }
+    if ($line !== '') out('    ' . rtrim($line));
+}
+
+function printResult(array $r): void
+{
+    if (isset($r['__error'])) {
+        err(Color::p('red', '  ✗ ' . $r['__error']));
+        if (!empty($r['__url'])) err(Color::p('dim', '    ' . $r['__url']));
+        return;
+    }
+
+    if ($r['kind'] === 'asn') {
+        row('ASN', Color::p('green', (string)$r['query']));
+        row('Name', $r['name'] ? Color::p('bold', $r['name']) : null);
+        row('Holder', $r['holder']);
+        row('Block', $r['range']);
+    } else { // ip | cidr
+        $label = $r['kind'] === 'cidr' ? 'CIDR query' : 'IP';
+        row($label, Color::p('bold', (string)$r['query']));
+        if (!empty($r['origin_as'])) {
+            $parts = [];
+            foreach ($r['origin_as'] as $as) {
+                $nm = $r['origin_names'][$as] ?? null;
+                $parts[] = $nm ? "{$as} ({$nm})" : $as;
+            }
+            row('Origin AS', Color::p('green', implode(', ', $parts)));
+        } elseif (!empty($r['origin_error'])) {
+            row('Origin AS', Color::p('yellow', '⚠ ' . $r['origin_error']));
+        } else {
+            row('Origin AS', Color::p('dim', 'not announced in BGP'));
+        }
+        row('BGP prefix', $r['bgp_prefix'] ?? null);
+        row('Network', $r['name']);
+        row('Holder', $r['holder']);
+        row('Block', $r['cidr']);
+        row('Range', $r['range']);
+        row('Type', $r['type']);
+    }
+    row('Handle', $r['handle']);
+    row('Country', $r['country']);
+    row('RIR', Color::p('cyan', (string)$r['rir']));
+    row('Registered', $r['registered']);
+    row('Changed', $r['changed']);
+    row('whois', $r['port43'] ?? null);
+    row('Source', Color::p('dim', (string)$r['__url']));
+
+    // Announced prefixes (ASN only)
+    if ($r['kind'] === 'asn' && isset($r['prefixes_source'])) {
+        $v4 = $r['prefixes_v4'] ?? []; $v6 = $r['prefixes_v6'] ?? [];
+        if (isset($r['prefixes_error'])) {
+            err(Color::p('yellow', '  ⚠ Prefixes unavailable: ' . $r['prefixes_error']));
+        } else {
+            row('Prefixes', Color::p('green', sprintf('%d IPv4, %d IPv6', count($v4), count($v6))));
+            if ($v4) { out('  ' . Color::p('dim', 'IPv4 announced')); printPrefixList($v4); }
+            if ($v6) { out('  ' . Color::p('dim', 'IPv6 announced')); printPrefixList($v6, 3, 30); }
+        }
+        row('Pfx source', Color::p('dim', (string)$r['prefixes_source']));
+    }
+}
+
+/* ----------------------------------------------------------------- main */
+
+// When included as a library (e.g. by tests), expose functions only, no main.
+if (defined('EXPLORA_LIB')) return;
+
+$args = array_slice($argv, 1);
+
+$json = false; $raw = false; $useCache = true; $withPrefixes = true; $targets = [];
+foreach ($args as $a) {
+    switch ($a) {
+        case '-h': case '--help': usage(); exit(0);
+        case '--json':        $json = true; break;
+        case '--raw':         $raw = true; break;
+        case '--no-color':    Color::$enabled = false; break;
+        case '--no-cache':    $useCache = false; break;
+        case '--no-prefixes': $withPrefixes = false; break;
+        default:              $targets[] = $a;
+    }
+}
+
+if ($json || !stream_isatty(STDOUT)) Color::$enabled = false;
+
+if ($targets === []) {
+    err('Error: no target given.' . PHP_EOL);
+    usage();
+    exit(1);
+}
+
+$report = [];
+foreach ($targets as $t) {
+    $type  = detectType($t);
+    $entry = ['target' => $t, 'type' => $type, 'results' => []];
+
+    try {
+        switch ($type) {
+            case 'ipv4':
+            case 'ipv6':
+            case 'cidr4':
+            case 'cidr6':
+                $entry['results'][] = lookupIp($t, $type, $useCache);
+                break;
+            case 'asn':
+                $entry['results'][] = lookupAsn($t, $useCache, $withPrefixes);
+                break;
+            case 'domain':
+                $ips = resolveDomain($t);
+                $entry['resolved'] = $ips;
+                foreach ($ips as $ip) {
+                    $entry['results'][] = lookupIp($ip, detectType($ip), $useCache);
+                }
+                if ($ips === []) {
+                    $entry['results'][] = ['__error' => "Could not resolve domain: {$t}"];
+                }
+                break;
+            default:
+                $entry['results'][] = ['__error' => "Unrecognized target: {$t}"];
+        }
+    } catch (Throwable $e) {
+        $entry['results'][] = ['__error' => $e->getMessage()];
+    }
+
+    $report[] = $entry;
+}
+
+/* --------- raw RDAP output (single target, single response) */
+if ($raw) {
+    $first = $report[0]['results'][0] ?? null;
+    if ($first && isset($first['__raw'])) {
+        out(json_encode($first['__raw'], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+        exit(0);
+    }
+    err('No raw RDAP response available.');
+    exit(1);
+}
+
+if ($json) {
+    out(json_encode($report, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+    exit(0);
+}
+
+$hadError = false;
+foreach ($report as $i => $e) {
+    if ($i > 0) out('');
+    out(Color::p('cyan', "▸ {$e['target']}") . ' ' . Color::p('dim', "({$e['type']})"));
+    if (isset($e['resolved'])) {
+        out('  ' . Color::p('dim', str_pad('Resolved', 12)) . implode(', ', $e['resolved']));
+    }
+    foreach ($e['results'] as $r) {
+        if (count($e['results']) > 1) out('');
+        printResult($r);
+        if (isset($r['__error'])) $hadError = true;
+    }
+}
+
+exit($hadError ? 1 : 0);
